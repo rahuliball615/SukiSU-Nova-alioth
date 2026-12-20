@@ -118,12 +118,6 @@ jobs:
           sed -i -e '/qcom,j3s-batt-profile;/d' arch/arm64/boot/dts/vendor/qcom/alioth-sm8250.dtsi
           sed -i -e '/fg-gen4-batterydata-apollo-sun-5000mah.dtsi/d' arch/arm64/boot/dts/vendor/qcom/alioth-sm8250.dtsi
 
-      - name: Revert to stock gpufreq
-        if: matrix.kernel == 3 || matrix.kernel == 4
-        run: |
-          cd kernel_tree
-          patch -p1 -f < "0001-stock-gpu-freq.patch"
-
       - name: Strip incompatible MLGO flags for older compilers
         if: ${{ github.event.inputs.COMPILER != 'r614150' && github.event.inputs.COMPILER != 'r639965' }}
         run: |
