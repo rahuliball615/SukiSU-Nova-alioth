@@ -1,0 +1,322 @@
+name: FD-SukiSU-Nova-alioth-builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      KERNEL_NAME:
+        description: 'Kernel localversion suffix'
+        default: '-FakeDreamer-snowdrop-Nova'
+        required: true
+      COMPILER:
+        description: 'Choose compiler'
+        required: true
+        type: choice
+        options:
+          - r614150
+          - neutron
+          - r574158
+          - r639965
+        default: r614150
+      LTO_CHOICE:
+        description: 'LTO mode'
+        required: true
+        type: choice
+        options:
+          - thin_lto
+          - full_lto
+        default: thin_lto
+      VARIANT_TAG:
+        description: 'Zip filename tag: stk or j3s, plus miui or aosp (e.g. stk-miui, j3s-miui)'
+        default: 'stk-miui'
+        required: true
+      ENABLE_NTSYNC:
+        description: '[Extra] Enable NT synchronization (NTSYNC)'
+        required: false
+        type: boolean
+        default: true
+      ENABLE_NOMOUNT:
+        description: '[Extra] Enable NoMount support (NOMOUNT)'
+        required: false
+        type: boolean
+        default: false
+      ENABLE_RW_SWAPPINESS:
+        description: '[Extra] Allow modification of swappiness'
+        required: false
+        type: boolean
+        default: false
+      ENABLE_BYPASS_CHARGING:
+        description: '[Extra] Enable bypass charging'
+        required: false
+        type: boolean
+        default: false
+      ENABLE_SELINUX_SPOOF:
+        description: '[Extra] Spoof SELinux enforcing status'
+        required: false
+        type: boolean
+        default: false
+      ANYKERNEL_URL:
+        description: 'AnyKernel3 repo URL'
+        default: 'https://github.com/re-noroi/anykernel3-test'
+        required: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flex libncurses6 bison cpio zip unzip wget
+
+      - name: Download & Extract Clang
+        run: |
+          if [[ "${{ github.event.inputs.COMPILER }}" == "r574158" ]]; then
+            wget https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/ebcc6c3bef363bc539ea39f45b6abae1dce6ff1a/clang-r574158.tar.gz -O clang.tar.gz
+            mkdir clang
+            tar -xf clang.tar.gz -C clang
+          elif [[ "${{ github.event.inputs.COMPILER }}" == "r614150" ]]; then
+            wget https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/16fae8ef5b856b1d3e02a55274e4327c5842bb34/clang-r614150.tar.gz -O clang.tar.gz
+            mkdir clang
+            tar -xf clang.tar.gz -C clang
+          elif [[ "${{ github.event.inputs.COMPILER }}" == "r639965" ]]; then
+            wget https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/c85766b30cc6996057b3414cb30a8b2f0f98f75c/clang-r639965.tar.gz -O clang.tar.gz
+            mkdir clang
+            tar -xf clang.tar.gz -C clang
+          else
+            wget https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/06092026/neutron-clang-06092026.tar.zst -O clang.tar.zst
+            mkdir clang
+            unzstd -d clang.tar.zst
+            tar -xf clang.tar -C clang
+          fi
+
+      - name: Checkout Builder Repo
+        uses: actions/checkout@v4
+
+      - name: Clone FakeDreamer Kernel Source (v2.3-rel)
+        run: |
+          git clone --depth=1 --branch v2.3-rel https://github.com/re-noroi/kernel_sm8250.git kernel_tree
+
+      - name: Integrate SukiSU Nova Driver
+        run: |
+          rm -rf kernel_tree/drivers/kernelsu
+          cp -a sukisu/kernelsu kernel_tree/drivers/kernelsu
+          sed -i '/CONFIG_KSU_FEATURE_SULOG=y/d' kernel_tree/arch/arm64/configs/vendor/alioth_defconfig
+
+      - name: Set Kernel Version
+        run: |
+          sed -i -E "s|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"${{ github.event.inputs.KERNEL_NAME }}\"|" kernel_tree/arch/arm64/configs/vendor/alioth_defconfig
+
+      - name: Change different battery type
+        if: matrix.kernel == 3 || matrix.kernel == 4
+        run: |
+          cd kernel_tree
+          sed -i -e '/qcom,j3s-batt-profile;/d' arch/arm64/boot/dts/vendor/qcom/alioth-sm8250.dtsi
+          sed -i -e '/fg-gen4-batterydata-apollo-sun-5000mah.dtsi/d' arch/arm64/boot/dts/vendor/qcom/alioth-sm8250.dtsi
+
+      - name: Revert to stock gpufreq
+        if: matrix.kernel == 3 || matrix.kernel == 4
+        run: |
+          cd kernel_tree
+          patch -p1 -f < "0001-stock-gpu-freq.patch"
+
+      - name: Strip incompatible MLGO flags for older compilers
+        if: ${{ github.event.inputs.COMPILER != 'r614150' && github.event.inputs.COMPILER != 'r639965' }}
+        run: |
+          cd kernel_tree
+          if [[ "${{ github.event.inputs.COMPILER }}" == "neutron" ]]; then
+            sed -i -e '/regalloc-enable-advisor/s/^/#/' -e '/enable-ml-inliner/s/^/#/' -e '/ml-inliner-model-selector/s/^/#/' Makefile
+          else
+            sed -i -e '/ml-inliner-model-selector/s/^/#/' Makefile
+          fi
+
+      - name: Change LTO Type
+        if: ${{ github.event.inputs.LTO_CHOICE == 'thin_lto' }}
+        run: |
+          cd kernel_tree
+          sed -i -e '/# CONFIG_LTO_CLANG_THIN is not set/c\CONFIG_LTO_CLANG_THIN=y;' arch/arm64/configs/vendor/alioth_defconfig
+          sed -i -e '/CONFIG_LTO_CLANG_FULL=y/c\# CONFIG_LTO_CLANG_FULL is not set;' arch/arm64/configs/vendor/alioth_defconfig
+
+      - name: Apply Custom Feature Switches
+        run: |
+          cd kernel_tree
+          DEFCONFIG="arch/arm64/configs/vendor/alioth_defconfig"
+          chmod +x ./scripts/config
+
+          toggle_config() {
+            local feature=$1
+            local state=$2
+
+            if [[ "$state" == 'true' ]]; then
+              echo "  [+] Enabling $feature"
+              ./scripts/config --file $DEFCONFIG --enable "$feature"
+            else
+              echo "  [-] Disabling $feature"
+              ./scripts/config --file $DEFCONFIG --disable "$feature"
+            fi
+          }
+
+          echo "==== Applying Extra Features ===="
+          toggle_config "CONFIG_NTSYNC" "${{ github.event.inputs.ENABLE_NTSYNC }}"
+          toggle_config "CONFIG_NOMOUNT" "${{ github.event.inputs.ENABLE_NOMOUNT }}"
+          toggle_config "CONFIG_RW_SWAPPINESS" "${{ github.event.inputs.ENABLE_RW_SWAPPINESS }}"
+          toggle_config "CONFIG_BYPASS_CHARGING" "${{ github.event.inputs.ENABLE_BYPASS_CHARGING }}"
+          toggle_config "CONFIG_SELINUX_SPOOF" "${{ github.event.inputs.ENABLE_SELINUX_SPOOF }}"
+          echo "================================="
+
+      - name: Apply Modifications (MIUI build)
+        if: matrix.kernel == 2 || matrix.kernel == 4
+        run: |
+          cd kernel_tree
+          sed -i -e '/<2553600>,/c\<2553600>;' arch/arm64/boot/dts/vendor/qcom/kona.dtsi
+          sed -i -e '/<2649600>,/c\//<2649600>,' arch/arm64/boot/dts/vendor/qcom/kona.dtsi
+          sed -i -e '/<2745600>,/c\//<2745600>,' arch/arm64/boot/dts/vendor/qcom/kona.dtsi
+          sed -i -e '/<2841600>,/c\//<2841600>,' arch/arm64/boot/dts/vendor/qcom/kona.dtsi
+          sed -i -e '/<3187200>;/c\//<3187200>;' arch/arm64/boot/dts/vendor/qcom/kona.dtsi
+          sed -i -e 's/qcom,mdss-pan-physical-width-dimension = <70>;/qcom,mdss-pan-physical-width-dimension = <695>;/' arch/arm64/boot/dts/vendor/qcom/dsi-panel-k11a-38-08-0a-dsc-cmd.dtsi
+          sed -i -e 's/qcom,mdss-pan-physical-height-dimension = <155>;/qcom,mdss-pan-physical-height-dimension = <1546>;/' arch/arm64/boot/dts/vendor/qcom/dsi-panel-k11a-38-08-0a-dsc-cmd.dtsi
+
+      - name: Build Kernel
+        run: |
+          export PATH="$(pwd)/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=ARM64
+          export KBUILD_BUILD_USER="renoroi"
+          export KBUILD_BUILD_HOST="dreamstate"
+          export KBUILD_BUILD_TIMESTAMP="$(TZ=UTC-7 date)"
+          cd kernel_tree
+          make O=out vendor/alioth_defconfig
+          make O=out CC=clang -j$(nproc --all) CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1
+          if [[ "${{ matrix.kernel }}" == 1 ]]; then
+            cp out/arch/arm64/boot/Image.gz ../Image.gz
+            mv out/arch/arm64/boot/dtbo.img ../alioth-j3s-dtbo-aosp.img
+            mv out/arch/arm64/boot/dtb.img ../alioth-normal-dtb
+          elif [[ "${{ matrix.kernel }}" == 2 ]]; then
+            cp out/arch/arm64/boot/Image.gz ../Image.gz
+            mv out/arch/arm64/boot/dtbo.img ../alioth-j3s-dtbo-miui.img
+            mv out/arch/arm64/boot/dtb.img ../alioth-effcpu-dtb
+          elif [[ "${{ matrix.kernel }}" == 3 ]]; then
+            mv out/arch/arm64/boot/dtb.img ../alioth-normal-gpustk-dtb
+            mv out/arch/arm64/boot/dtbo.img ../alioth-stock-dtbo-aosp.img
+          else
+            mv out/arch/arm64/boot/dtb.img ../alioth-effcpu-gpustk-dtb
+            mv out/arch/arm64/boot/dtbo.img ../alioth-stock-dtbo-miui.img
+          fi
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        if: matrix.kernel == 1
+        with:
+          name: kernel-1-base
+          path: Image.gz
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        if: matrix.kernel == 1
+        with:
+          name: kernel-part-1-addon
+          path: |
+            alioth-j3s-dtbo-aosp.img
+            alioth-normal-dtb
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        if: matrix.kernel == 2
+        with:
+          name: kernel-part-2-addon
+          path: |
+            alioth-j3s-dtbo-miui.img
+            alioth-effcpu-dtb
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        if: matrix.kernel == 3
+        with:
+          name: kernel-part-3-addon
+          path: |
+            alioth-stock-dtbo-aosp.img
+            alioth-normal-gpustk-dtb
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        if: matrix.kernel == 4
+        with:
+          name: kernel-part-4-addon
+          path: |
+            alioth-stock-dtbo-miui.img
+            alioth-effcpu-gpustk-dtb
+
+  package_anykernel:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Kernel Build Image
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-1-base
+          path: kernel-1-base
+
+      - name: Download Kernel Build Addon 1
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-part-1-addon
+          path: kernel-part-1-addon
+
+      - name: Download Kernel Build Addon 2
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-part-2-addon
+          path: kernel-part-2-addon
+
+      - name: Download Kernel Build Addon 3
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-part-3-addon
+          path: kernel-part-3-addon
+
+      - name: Download Kernel Build Addon 4
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-part-4-addon
+          path: kernel-part-4-addon
+
+      - name: Clone AnyKernel3
+        run: git clone --depth=1 -b main "${{ github.event.inputs.ANYKERNEL_URL }}" AnyKernel3
+
+      - name: Move Kernel Files to AnyKernel3
+        run: |
+          mv kernel-1-base/* AnyKernel3/
+          mv kernel-part-1-addon/* AnyKernel3/
+          mv kernel-part-2-addon/* AnyKernel3/
+          mv kernel-part-3-addon/* AnyKernel3/
+          mv kernel-part-4-addon/* AnyKernel3/
+
+      - name: Create Flashable Zip
+        run: |
+          ZIP_NAME="FD-ksu-alioth-sukisu-${{ github.event.inputs.VARIANT_TAG }}-$(date +%Y%m%d).zip"
+          echo "ZIP_NAME=${ZIP_NAME}" >> $GITHUB_ENV
+          cd AnyKernel3
+          zip -r9 "../${ZIP_NAME}" . -x ".git/*" ".github/*"
+          cd ..
+          sha256sum "${ZIP_NAME}"
+
+      - name: Upload Flashable Kernel Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: FD-SukiSU-Nova-alioth-${{ github.event.inputs.VARIANT_TAG }}
+          path: ${{ env.ZIP_NAME }}
+
+      - name: Build Summary
+        run: |
+          {
+            echo "### SukiSU Nova FakeDreamer build ready"
+            echo ""
+            echo "- Extract the downloaded artifact zip; the inner **${{ env.ZIP_NAME }}** is the flashable zip."
+            echo "- Install SukiSU Nova manager APK (package com.sukisu.nova) from the SukiSU-Nova releases page."
+            echo "- Uninstall noroiSU / old KernelSU manager before flashing."
+          } >> $GITHUB_STEP_SUMMARY
